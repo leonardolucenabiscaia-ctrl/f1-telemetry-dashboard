@@ -378,3 +378,276 @@ def merge_position_at_lap_end(laps: pd.DataFrame, position: pd.DataFrame) -> pd.
         )
         laps.loc[merged["index"], "position"] = merged["position"].to_numpy()
     return laps.drop(columns=["lap_end"])
+
+
+# --- Corner Analysis ---------------------------------------------------
+#
+# A corner's (x, y) position (from the MultiViewer circuit reference, or
+# from algorithmic detection) doesn't come with a matching lap-distance
+# value in the same units our telemetry uses, so ``locate_corners_on_distance``
+# finds it by nearest-neighbour match against a reference lap's telemetry —
+# safe because that telemetry's (X, Y) was already confirmed to line up with
+# the circuit reference's coordinates (see the Track Map tab).
+
+
+def locate_corners_on_distance(corners: pd.DataFrame, reference_telemetry: pd.DataFrame) -> pd.DataFrame:
+    """Attach a ``distance`` (meters along the lap) column to a corners frame.
+
+    For each corner, the closest point on ``reference_telemetry`` by (X, Y)
+    gives that corner's distance along the lap.
+    """
+    corners = corners.copy()
+    if reference_telemetry.empty or corners.empty:
+        corners["distance"] = np.nan
+        return corners
+    tel_x = reference_telemetry["X"].to_numpy()
+    tel_y = reference_telemetry["Y"].to_numpy()
+    tel_distance = reference_telemetry["Distance"].to_numpy()
+    distances = []
+    for _, corner in corners.iterrows():
+        sq_dist = (tel_x - corner["x"]) ** 2 + (tel_y - corner["y"]) ** 2
+        distances.append(tel_distance[int(np.argmin(sq_dist))])
+    corners["distance"] = distances
+    return corners.sort_values("distance").reset_index(drop=True)
+
+
+@dataclass
+class CornerMetrics:
+    """Per-driver metrics for one corner. ``valid`` is False (all other
+    fields NaN) when the analysis window isn't fully covered by telemetry —
+    callers should show a friendly warning instead of plotting these."""
+
+    corner_number: int
+    valid: bool
+    window_start_m: float = float("nan")
+    window_end_m: float = float("nan")
+    entry_speed_kmh: float = float("nan")
+    braking_distance_m: float = float("nan")
+    apex_speed_kmh: float = float("nan")
+    apex_distance_m: float = float("nan")
+    throttle_on_offset_m: float = float("nan")
+    throttle_full_offset_m: float = float("nan")
+    exit_speed_kmh: float = float("nan")
+    window_time_s: float = float("nan")
+
+
+def compute_corner_metrics(
+    telemetry: pd.DataFrame,
+    corner_number: int,
+    corner_distance: float,
+    window_m: float = 150.0,
+    throttle_threshold: float = 20.0,
+    grid_step_m: float = 1.0,
+) -> CornerMetrics:
+    """Entry/braking/apex/throttle-pickup/exit metrics within a corner window.
+
+    The window is ``[corner_distance - window_m, corner_distance + window_m]``,
+    clipped to whatever the lap's telemetry actually covers — if that leaves
+    no usable window (e.g. a corner right at the start/finish line, or
+    missing telemetry), ``valid=False`` is returned rather than raising.
+    Braking is detected as the first point before the corner where
+    ``Brake`` is nonzero (OpenF1's brake channel is effectively boolean,
+    like FastF1's), and throttle pickup as the first point after the apex
+    where ``Throttle`` crosses ``throttle_threshold`` / reaches 100.
+    """
+    window_start = corner_distance - window_m
+    window_end = corner_distance + window_m
+    invalid = CornerMetrics(corner_number=corner_number, valid=False, window_start_m=window_start, window_end_m=window_end)
+    if telemetry.empty:
+        return invalid
+
+    track_min, track_max = telemetry["Distance"].min(), telemetry["Distance"].max()
+    # The full requested window must be covered — a corner near the start/finish
+    # line (window extends past 0 or the lap's end) or a lap with a telemetry
+    # gap is marked invalid here rather than silently analyzed over less track.
+    if window_start < track_min - 1e-6 or window_end > track_max + 1e-6:
+        return invalid
+
+    grid = np.arange(window_start, window_end, grid_step_m)
+    resampled = interpolate_on_distance(telemetry, grid, ["Speed", "Throttle", "Brake", "Time"])
+    if resampled[["Speed", "Time"]].isna().any().any():
+        return invalid
+
+    entry_speed = float(resampled["Speed"].iloc[0])
+    exit_speed = float(resampled["Speed"].iloc[-1])
+    window_time = float(resampled["Time"].iloc[-1] - resampled["Time"].iloc[0])
+
+    apex_idx = int(resampled["Speed"].idxmin())
+    apex_speed = float(resampled["Speed"].iloc[apex_idx])
+    apex_distance = float(resampled["Distance"].iloc[apex_idx])
+
+    pre_corner = resampled[resampled["Distance"] <= corner_distance]
+    braking_rows = pre_corner.index[pre_corner["Brake"] > 0]
+    braking_distance = (
+        float(corner_distance - resampled.loc[braking_rows[0], "Distance"]) if len(braking_rows) else float("nan")
+    )
+
+    post_apex = resampled.iloc[apex_idx:]
+    throttle_on_rows = post_apex.index[post_apex["Throttle"] >= throttle_threshold]
+    throttle_on_offset = (
+        float(resampled.loc[throttle_on_rows[0], "Distance"] - corner_distance) if len(throttle_on_rows) else float("nan")
+    )
+    throttle_full_rows = post_apex.index[post_apex["Throttle"] >= 100]
+    throttle_full_offset = (
+        float(resampled.loc[throttle_full_rows[0], "Distance"] - corner_distance) if len(throttle_full_rows) else float("nan")
+    )
+
+    return CornerMetrics(
+        corner_number=corner_number,
+        valid=True,
+        window_start_m=window_start,
+        window_end_m=window_end,
+        entry_speed_kmh=entry_speed,
+        braking_distance_m=braking_distance,
+        apex_speed_kmh=apex_speed,
+        apex_distance_m=apex_distance,
+        throttle_on_offset_m=throttle_on_offset,
+        throttle_full_offset_m=throttle_full_offset,
+        exit_speed_kmh=exit_speed,
+        window_time_s=window_time,
+    )
+
+
+@dataclass
+class CornerComparison:
+    """Two drivers' metrics for one corner, plus the time delta between them."""
+
+    corner_number: int
+    metrics_a: CornerMetrics
+    metrics_b: CornerMetrics
+    delta_time_s: float  # positive = driver B slower through this corner window
+
+
+def compare_corner(
+    telemetry_a: pd.DataFrame,
+    telemetry_b: pd.DataFrame,
+    corner_number: int,
+    corner_distance: float,
+    window_m: float = 150.0,
+    throttle_threshold: float = 20.0,
+) -> CornerComparison:
+    """Compute and compare both drivers' metrics for a single corner."""
+    metrics_a = compute_corner_metrics(telemetry_a, corner_number, corner_distance, window_m, throttle_threshold)
+    metrics_b = compute_corner_metrics(telemetry_b, corner_number, corner_distance, window_m, throttle_threshold)
+    delta = metrics_b.window_time_s - metrics_a.window_time_s if metrics_a.valid and metrics_b.valid else float("nan")
+    return CornerComparison(corner_number=corner_number, metrics_a=metrics_a, metrics_b=metrics_b, delta_time_s=delta)
+
+
+def build_corner_summary_table(
+    corners: pd.DataFrame,
+    telemetry_a: pd.DataFrame,
+    telemetry_b: pd.DataFrame,
+    label_a: str,
+    label_b: str,
+    window_m: float = 150.0,
+    throttle_threshold: float = 20.0,
+    tie_margin_kmh: float = 1.0,
+) -> pd.DataFrame:
+    """One row per corner: both drivers' entry/apex/exit speeds, the time
+    delta, and which driver is stronger in each phase (within ``tie_margin_kmh``,
+    phases are called "Even" rather than attributed to noise)."""
+
+    def _stronger(value_a: float, value_b: float) -> str:
+        if not (np.isfinite(value_a) and np.isfinite(value_b)):
+            return "N/A"
+        if value_a > value_b + tie_margin_kmh:
+            return label_a
+        if value_b > value_a + tie_margin_kmh:
+            return label_b
+        return "Even"
+
+    rows = []
+    for _, corner in corners.iterrows():
+        comparison = compare_corner(
+            telemetry_a, telemetry_b, int(corner["number"]), float(corner["distance"]), window_m, throttle_threshold
+        )
+        a, b = comparison.metrics_a, comparison.metrics_b
+        rows.append(
+            {
+                "Corner": comparison.corner_number,
+                f"{label_a} entry (km/h)": a.entry_speed_kmh,
+                f"{label_b} entry (km/h)": b.entry_speed_kmh,
+                f"{label_a} apex (km/h)": a.apex_speed_kmh,
+                f"{label_b} apex (km/h)": b.apex_speed_kmh,
+                f"{label_a} exit (km/h)": a.exit_speed_kmh,
+                f"{label_b} exit (km/h)": b.exit_speed_kmh,
+                "Delta (s)": comparison.delta_time_s,
+                "Stronger entry": _stronger(a.entry_speed_kmh, b.entry_speed_kmh),
+                "Stronger apex": _stronger(a.apex_speed_kmh, b.apex_speed_kmh),
+                "Stronger exit": _stronger(a.exit_speed_kmh, b.exit_speed_kmh),
+                "valid": a.valid and b.valid,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def generate_corner_insight(
+    comparison: CornerComparison,
+    label_a: str,
+    label_b: str,
+    speed_threshold_kmh: float = 2.0,
+    distance_threshold_m: float = 3.0,
+    time_threshold_s: float = 0.02,
+) -> str:
+    """A 2-3 sentence, rule-based summary of a corner comparison.
+
+    Only differences at or above the given thresholds are mentioned; small
+    ones are explicitly called out as marginal rather than overstated.
+    """
+    a, b = comparison.metrics_a, comparison.metrics_b
+    if not (a.valid and b.valid):
+        return "Not enough telemetry coverage in this window to compare the two drivers reliably."
+
+    candidates: list[tuple[float, str, str]] = []  # (significance, leader, phrase)
+
+    apex_diff = b.apex_speed_kmh - a.apex_speed_kmh
+    if abs(apex_diff) >= speed_threshold_kmh:
+        leader = label_b if apex_diff > 0 else label_a
+        candidates.append((abs(apex_diff) / speed_threshold_kmh, leader, f"carries {abs(apex_diff):.0f} km/h more at the apex"))
+
+    if np.isfinite(a.throttle_full_offset_m) and np.isfinite(b.throttle_full_offset_m):
+        offset_diff = a.throttle_full_offset_m - b.throttle_full_offset_m  # > 0 => B reaches full throttle earlier
+        if abs(offset_diff) >= distance_threshold_m:
+            leader = label_b if offset_diff > 0 else label_a
+            candidates.append(
+                (abs(offset_diff) / distance_threshold_m, leader, f"gets back to full throttle {abs(offset_diff):.0f} m earlier")
+            )
+
+    if np.isfinite(a.braking_distance_m) and np.isfinite(b.braking_distance_m):
+        brake_diff = a.braking_distance_m - b.braking_distance_m  # > 0 => B brakes later (closer to the corner)
+        if abs(brake_diff) >= distance_threshold_m:
+            leader = label_b if brake_diff > 0 else label_a
+            candidates.append((abs(brake_diff) / distance_threshold_m, leader, f"brakes {abs(brake_diff):.0f} m later"))
+
+    exit_diff = b.exit_speed_kmh - a.exit_speed_kmh
+    if abs(exit_diff) >= speed_threshold_kmh:
+        leader = label_b if exit_diff > 0 else label_a
+        candidates.append((abs(exit_diff) / speed_threshold_kmh, leader, f"carries {abs(exit_diff):.0f} km/h more on exit"))
+
+    candidates.sort(key=lambda c: c[0], reverse=True)
+
+    phase_sentence = None
+    top_leader = None
+    if candidates:
+        top_leader = candidates[0][1]
+        phrases = [candidates[0][2]]
+        for _, leader, phrase in candidates[1:]:
+            if leader == top_leader and len(phrases) < 2:
+                phrases.append(phrase)
+        phase_sentence = f"{top_leader} {' and '.join(phrases)}."
+
+    time_sentence = None
+    if np.isfinite(comparison.delta_time_s) and abs(comparison.delta_time_s) >= time_threshold_s:
+        time_leader = label_a if comparison.delta_time_s > 0 else label_b
+        gain = abs(comparison.delta_time_s)
+        if phase_sentence and top_leader == time_leader:
+            phase_sentence = phase_sentence.rstrip(".") + f", gaining {gain:.2f}s in this corner."
+        else:
+            time_sentence = f"{time_leader} gains {gain:.2f}s in this corner."
+    elif np.isfinite(comparison.delta_time_s):
+        time_sentence = "The time difference through this corner is marginal."
+
+    sentences = [s for s in (phase_sentence, time_sentence) if s]
+    if not sentences:
+        return f"{label_a} and {label_b} are essentially identical through this corner — no meaningful difference detected."
+    return " ".join(sentences)

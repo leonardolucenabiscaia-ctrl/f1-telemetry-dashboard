@@ -3,13 +3,18 @@ import pandas as pd
 import pytest
 
 from src.analysis import (
+    build_corner_summary_table,
+    compare_corner,
+    compute_corner_metrics,
     compute_delta_time,
     compute_distance_from_speed,
     compute_lap_summary,
     compute_tyre_degradation,
     flag_pit_and_caution_laps,
+    generate_corner_insight,
     interpolate_on_distance,
     linear_regression,
+    locate_corners_on_distance,
     merge_position_at_lap_end,
 )
 
@@ -157,3 +162,147 @@ def test_merge_position_at_lap_end_backward_fill():
     )
     result = merge_position_at_lap_end(laps, position)
     assert result["position"].tolist() == [3, 2]
+
+
+# --- Corner Analysis -----------------------------------------------------
+
+
+def test_locate_corners_on_distance_nearest_match():
+    reference = pd.DataFrame(
+        {
+            "X": [0, 10, 20, 30, 40],
+            "Y": [0, 0, 0, 0, 0],
+            "Distance": [0, 100, 200, 300, 400],
+        }
+    )
+    corners = pd.DataFrame({"number": [1, 2], "x": [21, 1], "y": [0, 0]})
+    result = locate_corners_on_distance(corners, reference)
+    # corner 1 (x=21) is closest to X=20 -> Distance=200; corner 2 (x=1) closest to X=0 -> Distance=0
+    assert result.set_index("number").loc[1, "distance"] == 200
+    assert result.set_index("number").loc[2, "distance"] == 0
+    # sorted by distance along the lap
+    assert result["number"].tolist() == [2, 1]
+
+
+def _make_corner_telemetry() -> pd.DataFrame:
+    """A synthetic straight -> brake -> apex(150m) -> throttle -> straight corner.
+
+    Braking starts at 120m (30m before the apex at 150m); throttle crosses the
+    20% threshold at 160m (+10m) and reaches 100% at 190m (+40m).
+    """
+    distance = np.arange(0, 301, 1.0)
+    speed, throttle, brake = [], [], []
+    for d in distance:
+        if d < 120:
+            speed.append(300.0)
+            throttle.append(100.0)
+            brake.append(0)
+        elif d <= 150:
+            speed.append(300.0 - (d - 120) * (220.0 / 30.0))
+            throttle.append(0.0)
+            brake.append(100)
+        elif d < 160:
+            speed.append(80.0 + (d - 150) * (220.0 / 40.0))
+            throttle.append(0.0)
+            brake.append(0)
+        elif d < 190:
+            speed.append(80.0 + (d - 150) * (220.0 / 40.0))
+            throttle.append(25.0 + (d - 160) * (75.0 / 30.0))
+            brake.append(0)
+        else:
+            speed.append(300.0)
+            throttle.append(100.0)
+            brake.append(0)
+    time_s = distance / 50.0  # arbitrary but monotonic, 1 m = 0.02s
+    return pd.DataFrame({"Distance": distance, "Speed": speed, "Throttle": throttle, "Brake": brake, "Time": time_s})
+
+
+def test_compute_corner_metrics_basic():
+    telemetry = _make_corner_telemetry()
+    metrics = telemetry
+    result = compute_corner_metrics(metrics, corner_number=1, corner_distance=150.0, window_m=100.0, throttle_threshold=20.0)
+
+    # Note: interpolate_on_distance nudges the distance axis by a tiny
+    # (index * 1e-6) epsilon to guarantee strict monotonicity, so exact
+    # sample points can be off by a similarly tiny amount here.
+    assert result.valid
+    assert result.entry_speed_kmh == pytest.approx(300.0, abs=0.01)
+    assert result.exit_speed_kmh == pytest.approx(300.0, abs=0.01)
+    assert result.apex_speed_kmh == pytest.approx(80.0, abs=0.01)
+    assert result.apex_distance_m == pytest.approx(150.0, abs=0.01)
+    assert result.braking_distance_m == pytest.approx(30.0, abs=0.01)
+    assert result.throttle_on_offset_m == pytest.approx(10.0, abs=0.01)
+    # Looser tolerance here: the fixture's throttle hits exactly 100 right at
+    # the sample point being tested, and the monotonicity epsilon can nudge an
+    # exact-100 interpolated value a hair under the >=100 threshold, pushing
+    # detection to the next 1m grid step. Harmless in practice (real telemetry
+    # doesn't land values precisely on a grid point), but worth a wider margin.
+    assert result.throttle_full_offset_m == pytest.approx(40.0, abs=1.5)
+    # The grid is built with np.arange(window_start, window_end, step), which
+    # excludes the right endpoint, so it spans one step short of 200m.
+    assert result.window_time_s == pytest.approx((249.0 - 50.0) / 50.0, abs=0.01)
+
+
+def test_compute_corner_metrics_invalid_when_window_exceeds_telemetry():
+    telemetry = _make_corner_telemetry()
+    # Corner near the start of the lap: a 100m window would need negative distance.
+    result = compute_corner_metrics(telemetry, corner_number=1, corner_distance=50.0, window_m=100.0)
+    assert not result.valid
+    assert np.isnan(result.entry_speed_kmh)
+
+
+def test_compute_corner_metrics_invalid_on_empty_telemetry():
+    result = compute_corner_metrics(pd.DataFrame(), corner_number=1, corner_distance=150.0, window_m=100.0)
+    assert not result.valid
+
+
+def test_compare_corner_delta_sign():
+    telemetry_a = _make_corner_telemetry()
+    telemetry_b = telemetry_a.copy()
+    telemetry_b["Time"] = telemetry_b["Time"] + 0.05  # driver B is uniformly 0.05s slower everywhere
+
+    comparison = compare_corner(telemetry_a, telemetry_b, corner_number=1, corner_distance=150.0, window_m=100.0)
+    assert comparison.metrics_a.valid and comparison.metrics_b.valid
+    assert comparison.delta_time_s == pytest.approx(0.0, abs=1e-6)  # constant offset cancels in a window difference
+
+
+def test_generate_corner_insight_reports_significant_difference():
+    telemetry_a = _make_corner_telemetry()
+    telemetry_b = _make_corner_telemetry()
+    telemetry_b["Speed"] = telemetry_b["Speed"] + 10.0  # clearly faster everywhere, incl. apex
+    telemetry_b["Time"] = telemetry_b["Time"] - 0.5  # and faster through the window
+
+    comparison = compare_corner(telemetry_a, telemetry_b, corner_number=1, corner_distance=150.0, window_m=100.0)
+    insight = generate_corner_insight(comparison, "A", "B")
+    assert "B" in insight
+    assert "apex" in insight
+
+
+def test_generate_corner_insight_marginal_when_below_threshold():
+    telemetry_a = _make_corner_telemetry()
+    telemetry_b = _make_corner_telemetry()
+    telemetry_b["Speed"] = telemetry_b["Speed"] + 0.1  # negligible difference
+
+    comparison = compare_corner(telemetry_a, telemetry_b, corner_number=1, corner_distance=150.0, window_m=100.0)
+    insight = generate_corner_insight(comparison, "A", "B")
+    assert "marginal" in insight.lower() or "identical" in insight.lower()
+
+
+def test_generate_corner_insight_handles_invalid_comparison():
+    invalid_metrics_a = compute_corner_metrics(pd.DataFrame(), corner_number=1, corner_distance=150.0)
+    invalid_metrics_b = compute_corner_metrics(pd.DataFrame(), corner_number=1, corner_distance=150.0)
+    comparison = compare_corner(pd.DataFrame(), pd.DataFrame(), corner_number=1, corner_distance=150.0)
+    insight = generate_corner_insight(comparison, "A", "B")
+    assert "not enough" in insight.lower()
+
+
+def test_build_corner_summary_table_basic():
+    telemetry_a = _make_corner_telemetry()
+    telemetry_b = _make_corner_telemetry()
+    telemetry_b["Speed"] = telemetry_b["Speed"] + 10.0
+    corners = pd.DataFrame({"number": [1], "distance": [150.0]})
+
+    table = build_corner_summary_table(corners, telemetry_a, telemetry_b, "A", "B", window_m=100.0)
+    assert len(table) == 1
+    assert table.loc[0, "valid"]
+    assert table.loc[0, "Stronger apex"] == "B"
