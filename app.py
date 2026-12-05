@@ -1,6 +1,7 @@
 """F1 Telemetry Dashboard — Streamlit entry point and tab navigation."""
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -190,10 +191,6 @@ def render_lap_comparison(ctx: dict) -> None:
     )
 
 
-def render_placeholder(name: str) -> None:
-    st.info(f"🚧 {name} is coming in the next build step.")
-
-
 def render_track_map(ctx: dict) -> None:
     driver1, driver2 = ctx["driver1"], ctx["driver2"]
     label1, label2 = driver1["name_acronym"], driver2["name_acronym"]
@@ -309,6 +306,92 @@ def render_race_strategy(ctx: dict) -> None:
         st.info("No position data published for this session.")
 
 
+def render_tyre_degradation(ctx: dict) -> None:
+    session_key = ctx["session_key"]
+    drivers = ctx["drivers"]
+    laps = ctx["laps"]
+
+    try:
+        with st.spinner("Loading stints and pit/caution data..."):
+            stints = dl.get_stints(session_key)
+            pits = dl.get_pit_stops(session_key)
+            race_control = dl.get_race_control(session_key)
+    except dl.DataLoaderError as exc:
+        st.error(str(exc))
+        return
+
+    if stints.empty:
+        st.info("No tyre stint data published for this session.")
+        return
+
+    col_a, col_b = st.columns([2, 1])
+    selected_label = col_a.selectbox("Driver", drivers["name_acronym"].tolist(), key="degradation_driver")
+    fuel_correction = col_b.slider(
+        "Fuel-effect correction (s/lap)", min_value=0.0, max_value=0.15, value=0.06, step=0.005
+    )
+    selected_number = int(drivers[drivers["name_acronym"] == selected_label].iloc[0]["driver_number"])
+
+    with st.expander("Why correct for fuel?", expanded=False):
+        st.markdown(
+            "Lap times naturally get faster through a race as the car burns fuel and gets lighter — "
+            "left uncorrected, that trend can look like tyres are *improving*, which isn't physically "
+            "real. This assumes a car gains a constant "
+            f"**{fuel_correction:.3f}s per lap** purely from fuel burn (a simple linear approximation, "
+            "not a physical fuel model: roughly 1.5-2 kg of fuel burned per lap, and each 10 kg of fuel "
+            "costs around 0.03-0.04s/lap, per commonly cited F1 rules-of-thumb) and adds that time back "
+            "onto each lap before fitting the degradation line below, so the fitted slope isolates tyre "
+            "wear rather than fuel load."
+        )
+
+    driver_stints = stints[stints["driver_number"] == selected_number]
+    driver_laps = laps[laps["driver_number"] == selected_number]
+    flagged = an.flag_pit_and_caution_laps(driver_laps, pits, race_control)
+    attached = an.attach_tyre_age(flagged, driver_stints)
+    clean = attached[~(attached["is_pit_lap"] | attached["is_caution_lap"])].dropna(subset=["stint_number"])
+
+    stints_with_fit = []
+    for stint_number, stint_laps in clean.groupby("stint_number"):
+        result = an.compute_tyre_degradation(stint_laps, fuel_correction_s_per_lap=fuel_correction)
+        if len(result.tyre_age) == 0:
+            continue
+        stints_with_fit.append(
+            {
+                "stint_number": int(stint_number),
+                "compound": stint_laps["compound"].iloc[0],
+                "tyre_age": result.tyre_age,
+                "corrected_lap_time": result.corrected_lap_time_s,
+                "slope": result.slope_s_per_lap,
+                "intercept": result.intercept_s,
+                "r_squared": result.r_squared,
+            }
+        )
+
+    if not stints_with_fit:
+        st.warning(f"Not enough clean laps to fit a degradation trend for {selected_label}.")
+        return
+
+    st.plotly_chart(pl.plot_tyre_degradation(stints_with_fit, selected_label), use_container_width=True)
+    st.caption(
+        "A linear fit is a simplification: the first lap or two of a stint can still be skewed by "
+        "traffic, a standing start or cold tyres/brakes, which this model doesn't separate from "
+        "genuine tyre wear — that effect is easiest to spot as an outlier at the left edge of a stint."
+    )
+
+    summary = pd.DataFrame(
+        [
+            {
+                "Stint": s["stint_number"],
+                "Compound": s["compound"],
+                "Laps used": len(s["tyre_age"]),
+                "Degradation (s/lap)": f"{s['slope']:.3f}" if np.isfinite(s["slope"]) else "N/A",
+                "Fit quality (R²)": f"{s['r_squared']:.2f}" if np.isfinite(s["r_squared"]) else "N/A",
+            }
+            for s in stints_with_fit
+        ]
+    )
+    st.dataframe(summary, use_container_width=True, hide_index=True)
+
+
 def main() -> None:
     st.title("🏎️ F1 Telemetry Dashboard")
     st.caption(
@@ -331,7 +414,7 @@ def main() -> None:
     with tab3:
         render_race_strategy(ctx)
     with tab4:
-        render_placeholder("Tyre Degradation")
+        render_tyre_degradation(ctx)
 
 
 if __name__ == "__main__":

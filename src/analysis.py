@@ -114,9 +114,8 @@ def flag_pit_and_caution_laps(
 
     A lap is a "pit lap" if it is the recorded out-lap (``is_pit_out_lap``)
     or the lap on which a pit stop was logged (the in-lap). A lap is under
-    caution if a yellow/safety-car/VSC flag was active at any point during
-    it, matched by lap number when race control reports one, otherwise by
-    whether the flag's timestamp falls inside the lap's time window.
+    caution if it overlaps a safety-car/VSC/yellow-flag time window (see
+    ``_build_caution_intervals``).
     """
     laps = laps.copy()
     laps["is_pit_lap"] = laps.get("is_pit_out_lap", False).fillna(False)
@@ -127,24 +126,57 @@ def flag_pit_and_caution_laps(
         )
 
     laps["is_caution_lap"] = False
-    if race_control.empty or "flag" not in race_control.columns:
-        return laps
-
-    caution_flags = {"YELLOW", "DOUBLE YELLOW", "SAFETY CAR", "RED"}
-    caution_events = race_control[race_control["flag"].isin(caution_flags)]
-    if caution_events.empty:
+    intervals = _build_caution_intervals(race_control)
+    if not intervals:
         return laps
 
     laps["lap_end"] = laps["date_start"] + pd.to_timedelta(laps["lap_duration"].fillna(0), unit="s")
-    for _, lap in laps.iterrows():
-        if pd.isna(lap["date_start"]) or pd.isna(lap["lap_duration"]):
-            continue
-        overlapping = caution_events[
-            (caution_events["date"] >= lap["date_start"]) & (caution_events["date"] <= lap["lap_end"])
-        ]
-        if not overlapping.empty:
-            laps.loc[lap.name, "is_caution_lap"] = True
+    valid = laps["date_start"].notna() & laps["lap_duration"].notna()
+    for start, end in intervals:
+        overlap = valid & (laps["date_start"] <= end) & (laps["lap_end"] >= start)
+        laps.loc[overlap, "is_caution_lap"] = True
     return laps.drop(columns=["lap_end"])
+
+
+def _build_caution_intervals(race_control: pd.DataFrame) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Derive [start, end) time windows where a safety car/VSC/yellow flag was active.
+
+    OpenF1 reports safety car and VSC periods as ``category == "SafetyCar"``
+    messages ("VSC DEPLOYED" / "VSC ENDING", or the full safety car
+    equivalents) with no ``flag`` value, while plain yellow flags *do* set
+    ``flag``. Both are swept chronologically into caution windows here,
+    since neither alone covers every caution period in practice.
+    """
+    if race_control.empty:
+        return []
+    events = []
+    if "category" in race_control.columns:
+        safety_car = race_control[race_control["category"] == "SafetyCar"]
+        for _, row in safety_car.iterrows():
+            message = str(row.get("message") or "").upper()
+            if "DEPLOYED" in message:
+                events.append((row["date"], True))
+            elif "ENDING" in message or "CLEAR" in message:
+                events.append((row["date"], False))
+    if "flag" in race_control.columns:
+        flagged = race_control[race_control["flag"].notna()]
+        for _, row in flagged.iterrows():
+            flag = str(row["flag"]).upper()
+            if flag in {"YELLOW", "DOUBLE YELLOW", "SAFETY CAR", "RED"}:
+                events.append((row["date"], True))
+            elif flag in {"CLEAR", "GREEN"}:
+                events.append((row["date"], False))
+
+    events = sorted((e for e in events if pd.notna(e[0])), key=lambda e: e[0])
+    intervals: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    active_since = None
+    for timestamp, is_start in events:
+        if is_start and active_since is None:
+            active_since = timestamp
+        elif not is_start and active_since is not None:
+            intervals.append((active_since, timestamp))
+            active_since = None
+    return intervals
 
 
 def linear_regression(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
@@ -286,6 +318,28 @@ def build_pit_stop_summary(pit_stops: pd.DataFrame, stints: pd.DataFrame) -> pd.
                 }
             )
     return pd.DataFrame(rows, columns=columns).sort_values(["lap_number", "driver_number"]).reset_index(drop=True)
+
+
+def attach_tyre_age(laps: pd.DataFrame, stints: pd.DataFrame) -> pd.DataFrame:
+    """Attach ``stint_number``, ``compound`` and ``tyre_age`` to each lap.
+
+    ``tyre_age`` is the stint's starting age plus laps completed since the
+    stint began, derived from each stint's ``[lap_start, lap_end]`` range.
+    """
+    laps = laps.copy()
+    laps["stint_number"] = np.nan
+    laps["compound"] = None
+    laps["tyre_age"] = np.nan
+    for _, stint in stints.iterrows():
+        mask = (
+            (laps["driver_number"] == stint["driver_number"])
+            & (laps["lap_number"] >= stint["lap_start"])
+            & (laps["lap_number"] <= stint["lap_end"])
+        )
+        laps.loc[mask, "stint_number"] = stint["stint_number"]
+        laps.loc[mask, "compound"] = stint["compound"]
+        laps.loc[mask, "tyre_age"] = stint["tyre_age_at_start"] + (laps.loc[mask, "lap_number"] - stint["lap_start"])
+    return laps
 
 
 def merge_position_at_lap_end(laps: pd.DataFrame, position: pd.DataFrame) -> pd.DataFrame:
