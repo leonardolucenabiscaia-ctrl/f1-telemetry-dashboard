@@ -146,7 +146,7 @@ def get_laps(session_key: int) -> pd.DataFrame:
     if not data:
         raise DataLoaderError("No lap data available for this session.")
     df = pd.DataFrame(data)
-    df["date_start"] = pd.to_datetime(df["date_start"], utc=True, errors="coerce")
+    df["date_start"] = pd.to_datetime(df["date_start"], utc=True, format="ISO8601", errors="coerce")
     return df.sort_values(["driver_number", "lap_number"]).reset_index(drop=True)
 
 
@@ -171,7 +171,7 @@ def get_pit_stops(session_key: int) -> pd.DataFrame:
     columns = ["driver_number", "lap_number", "pit_duration", "date"]
     df = pd.DataFrame(data) if data else pd.DataFrame(columns=columns)
     if not df.empty:
-        df["date"] = pd.to_datetime(df["date"], utc=True, errors="coerce")
+        df["date"] = pd.to_datetime(df["date"], utc=True, format="ISO8601", errors="coerce")
     return df
 
 
@@ -185,7 +185,7 @@ def get_position(session_key: int) -> pd.DataFrame:
     columns = ["driver_number", "date", "position"]
     df = pd.DataFrame(data) if data else pd.DataFrame(columns=columns)
     if not df.empty:
-        df["date"] = pd.to_datetime(df["date"], utc=True, errors="coerce")
+        df["date"] = pd.to_datetime(df["date"], utc=True, format="ISO8601", errors="coerce")
     return df
 
 
@@ -199,7 +199,7 @@ def get_race_control(session_key: int) -> pd.DataFrame:
     columns = ["date", "flag", "category", "message", "lap_number", "scope"]
     df = pd.DataFrame(data) if data else pd.DataFrame(columns=columns)
     if not df.empty:
-        df["date"] = pd.to_datetime(df["date"], utc=True, errors="coerce")
+        df["date"] = pd.to_datetime(df["date"], utc=True, format="ISO8601", errors="coerce")
     return df
 
 
@@ -279,7 +279,7 @@ def _fetch_and_merge_telemetry(
         return pd.DataFrame()
 
     car_df = pd.DataFrame(car_data)
-    car_df["date"] = pd.to_datetime(car_df["date"], utc=True)
+    car_df["date"] = pd.to_datetime(car_df["date"], utc=True, format="ISO8601")
     car_df = car_df.sort_values("date").drop_duplicates(subset="date").reset_index(drop=True)
 
     car_df["Time"] = (car_df["date"] - car_df["date"].iloc[0]).dt.total_seconds()
@@ -289,7 +289,7 @@ def _fetch_and_merge_telemetry(
 
     if location_data:
         loc_df = pd.DataFrame(location_data)
-        loc_df["date"] = pd.to_datetime(loc_df["date"], utc=True)
+        loc_df["date"] = pd.to_datetime(loc_df["date"], utc=True, format="ISO8601")
         loc_df = loc_df.sort_values("date").drop_duplicates(subset="date").reset_index(drop=True)
         merged = pd.merge_asof(
             car_df,

@@ -1,0 +1,208 @@
+"""F1 Telemetry Dashboard — Streamlit entry point and tab navigation."""
+from __future__ import annotations
+
+import pandas as pd
+import streamlit as st
+
+from src import analysis as an
+from src import data_loader as dl
+from src import plots as pl
+from src.utils import format_gap, format_laptime, format_speed, get_driver_colors
+
+st.set_page_config(page_title="F1 Telemetry Dashboard", layout="wide", page_icon="🏎️")
+
+
+def _driver_row(drivers: pd.DataFrame, acronym: str) -> pd.Series:
+    return drivers[drivers["name_acronym"] == acronym].iloc[0]
+
+
+def _lap_options(laps: pd.DataFrame, driver_number: int) -> list[str]:
+    driver_laps = laps[(laps["driver_number"] == driver_number) & laps["lap_duration"].notna()]
+    options = ["Fastest lap"] + [str(n) for n in sorted(driver_laps["lap_number"].tolist())]
+    return options
+
+
+def _resolve_lap_number(laps: pd.DataFrame, driver_number: int, selection: str) -> int:
+    if selection == "Fastest lap":
+        return dl.get_fastest_lap_number(laps, driver_number)
+    return int(selection)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _load_lap_telemetry_cached(session_key: int, driver_number: int, lap_number: int) -> pd.DataFrame:
+    return dl.get_lap_telemetry(session_key, driver_number, lap_number)
+
+
+def render_sidebar() -> dict | None:
+    """Session + driver selectors shared by every tab. Returns None if blocked on an error."""
+    with st.sidebar:
+        st.header("Session")
+        year = st.selectbox("Year", dl.get_available_seasons())
+
+        try:
+            with st.spinner("Loading Grand Prix calendar..."):
+                meetings = dl.get_meetings(year)
+        except dl.DataLoaderError as exc:
+            st.error(str(exc))
+            return None
+
+        gp_name = st.selectbox("Grand Prix", meetings["meeting_name"].tolist())
+        meeting_key = int(meetings[meetings["meeting_name"] == gp_name].iloc[0]["meeting_key"])
+
+        try:
+            with st.spinner("Loading sessions..."):
+                sessions = dl.get_sessions(meeting_key)
+        except dl.DataLoaderError as exc:
+            st.error(str(exc))
+            return None
+
+        session_names = sessions["session_name"].tolist()
+        default_session_idx = next(
+            (i for pref in ("Race", "Qualifying", "Sprint") for i, s in enumerate(session_names) if s == pref),
+            0,
+        )
+        session_name = st.selectbox("Session", session_names, index=default_session_idx)
+        session_key = int(sessions[sessions["session_name"] == session_name].iloc[0]["session_key"])
+
+        try:
+            with st.spinner("Loading drivers..."):
+                drivers = dl.get_drivers(session_key)
+            with st.spinner("Loading laps..."):
+                laps = dl.get_laps(session_key)
+        except dl.DataLoaderError as exc:
+            st.error(str(exc))
+            return None
+
+        driver_acronyms = drivers["name_acronym"].tolist()
+        if len(driver_acronyms) < 2:
+            st.error("Not enough driver data available for this session.")
+            return None
+
+        # Default to the two drivers with the most valid laps, so the demo
+        # doesn't land on a driver who never set a timed lap in this session.
+        lap_counts = laps[laps["lap_duration"].notna()].groupby("driver_number").size()
+        ranked_numbers = lap_counts.sort_values(ascending=False).index.tolist()
+        number_to_acronym = dict(zip(drivers["driver_number"], drivers["name_acronym"]))
+        ranked_acronyms = [number_to_acronym[n] for n in ranked_numbers if n in number_to_acronym]
+        default1 = ranked_acronyms[0] if ranked_acronyms else driver_acronyms[0]
+        default2 = ranked_acronyms[1] if len(ranked_acronyms) > 1 else driver_acronyms[min(1, len(driver_acronyms) - 1)]
+
+        st.header("Drivers")
+        driver1_acronym = st.selectbox(
+            "Driver 1", driver_acronyms, index=driver_acronyms.index(default1), key="driver1"
+        )
+        driver2_acronym = st.selectbox(
+            "Driver 2", driver_acronyms, index=driver_acronyms.index(default2), key="driver2"
+        )
+
+        row1 = _driver_row(drivers, driver1_acronym)
+        row2 = _driver_row(drivers, driver2_acronym)
+
+        lap1_selection = st.selectbox(
+            f"{driver1_acronym} lap", _lap_options(laps, int(row1["driver_number"])), key="lap1"
+        )
+        lap2_selection = st.selectbox(
+            f"{driver2_acronym} lap", _lap_options(laps, int(row2["driver_number"])), key="lap2"
+        )
+
+        meeting_row = meetings[meetings["meeting_name"] == gp_name].iloc[0]
+
+        return {
+            "year": year,
+            "meeting": meeting_row,
+            "session_name": session_name,
+            "session_key": session_key,
+            "drivers": drivers,
+            "laps": laps,
+            "driver1": row1,
+            "driver2": row2,
+            "lap1_selection": lap1_selection,
+            "lap2_selection": lap2_selection,
+        }
+
+
+def render_lap_comparison(ctx: dict) -> None:
+    laps = ctx["laps"]
+    driver1, driver2 = ctx["driver1"], ctx["driver2"]
+    label1, label2 = driver1["name_acronym"], driver2["name_acronym"]
+    color1, color2 = get_driver_colors(driver1["team_colour"], driver2["team_colour"])
+
+    try:
+        lap1 = _resolve_lap_number(laps, int(driver1["driver_number"]), ctx["lap1_selection"])
+        lap2 = _resolve_lap_number(laps, int(driver2["driver_number"]), ctx["lap2_selection"])
+    except dl.DataLoaderError as exc:
+        st.error(str(exc))
+        return
+
+    try:
+        with st.spinner(f"Loading telemetry for {label1} (lap {lap1}) and {label2} (lap {lap2})..."):
+            tel1 = _load_lap_telemetry_cached(ctx["session_key"], int(driver1["driver_number"]), lap1)
+            tel2 = _load_lap_telemetry_cached(ctx["session_key"], int(driver2["driver_number"]), lap2)
+    except dl.DataLoaderError as exc:
+        st.error(str(exc))
+        return
+
+    lap_time1 = laps[(laps["driver_number"] == driver1["driver_number"]) & (laps["lap_number"] == lap1)][
+        "lap_duration"
+    ].iloc[0]
+    lap_time2 = laps[(laps["driver_number"] == driver2["driver_number"]) & (laps["lap_number"] == lap2)][
+        "lap_duration"
+    ].iloc[0]
+    summary1 = an.compute_lap_summary(tel1, lap_time1)
+    summary2 = an.compute_lap_summary(tel2, lap_time2)
+
+    cols = st.columns(6)
+    cols[0].metric(f"{label1} lap time", format_laptime(lap_time1))
+    cols[1].metric(f"{label2} lap time", format_laptime(lap_time2))
+    gap = (lap_time2 - lap_time1) if pd.notna(lap_time1) and pd.notna(lap_time2) else None
+    cols[2].metric(f"Gap ({label2} vs {label1})", format_gap(gap) if gap is not None else "N/A")
+    cols[3].metric(f"{label1} top speed", format_speed(summary1.top_speed_kmh))
+    cols[4].metric(f"{label2} top speed", format_speed(summary2.top_speed_kmh))
+    cols[5].metric(
+        "Min corner speed",
+        f"{format_speed(summary1.min_corner_speed_kmh)} / {format_speed(summary2.min_corner_speed_kmh)}",
+    )
+
+    delta = an.compute_delta_time(tel1, tel2)
+    if delta.empty:
+        st.warning("Could not compute a delta time comparison for these laps.")
+    else:
+        st.plotly_chart(pl.plot_delta_time(delta, label1, label2), use_container_width=True)
+
+    st.plotly_chart(
+        pl.plot_telemetry_comparison(tel1, tel2, label1, label2, color1, color2),
+        use_container_width=True,
+    )
+
+
+def render_placeholder(name: str) -> None:
+    st.info(f"🚧 {name} is coming in the next build step.")
+
+
+def main() -> None:
+    st.title("🏎️ F1 Telemetry Dashboard")
+    st.caption(
+        "Real Formula 1 session data via the free OpenF1 API — lap comparison, track dominance, "
+        "race strategy and tyre degradation."
+    )
+
+    ctx = render_sidebar()
+    tab1, tab2, tab3, tab4 = st.tabs(["Lap Comparison", "Track Map", "Race Strategy", "Tyre Degradation"])
+
+    if ctx is None:
+        with tab1:
+            st.warning("Fix the session selection in the sidebar to continue.")
+        return
+
+    with tab1:
+        render_lap_comparison(ctx)
+    with tab2:
+        render_placeholder("Track Map")
+    with tab3:
+        render_placeholder("Race Strategy")
+    with tab4:
+        render_placeholder("Tyre Degradation")
+
+
+if __name__ == "__main__":
+    main()
