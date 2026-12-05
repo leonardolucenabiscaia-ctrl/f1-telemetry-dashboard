@@ -106,6 +106,11 @@ def render_sidebar() -> dict | None:
             f"{driver2_acronym} lap", _lap_options(laps, int(row2["driver_number"])), key="lap2"
         )
 
+        st.header("Corner Analysis")
+        corner_window_m = st.slider(
+            "Corner window (± m)", min_value=50, max_value=300, value=150, step=10, key="corner_window_m"
+        )
+
         meeting_row = meetings[meetings["meeting_name"] == gp_name].iloc[0]
 
         return {
@@ -119,6 +124,7 @@ def render_sidebar() -> dict | None:
             "driver2": row2,
             "lap1_selection": lap1_selection,
             "lap2_selection": lap2_selection,
+            "corner_window_m": float(corner_window_m),
         }
 
 
@@ -183,12 +189,28 @@ def render_lap_comparison(ctx: dict) -> None:
     if delta.empty:
         st.warning("Could not compute a delta time comparison for these laps.")
     else:
-        st.plotly_chart(pl.plot_delta_time(delta, label1, label2), use_container_width=True)
+        st.plotly_chart(pl.plot_delta_time(delta, label1, label2), width="stretch")
 
     st.plotly_chart(
         pl.plot_telemetry_comparison(tel1, tel2, label1, label2, color1, color2),
-        use_container_width=True,
+        width="stretch",
     )
+
+
+def _resolve_corners(ctx: dict, reference_telemetry: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """Official MultiViewer corners (with a lap-distance column attached) when
+    available, else algorithmically detected ones. Never raises."""
+    meeting = ctx["meeting"]
+    corners = None
+    if pd.notna(meeting.get("circuit_key")):
+        corners = dl.get_circuit_corners(int(meeting["circuit_key"]), ctx["year"])
+    if corners is None or corners.empty:
+        corners = an.detect_corners_from_speed(reference_telemetry)
+        source = "algorithmically detected (official data unavailable for this circuit/year)"
+    else:
+        corners = an.locate_corners_on_distance(corners, reference_telemetry)
+        source = "official numbering (MultiViewer circuit reference)"
+    return corners, source
 
 
 def render_track_map(ctx: dict) -> None:
@@ -206,20 +228,12 @@ def render_track_map(ctx: dict) -> None:
     reference_label = col_b.radio("Reference lap for coloring", [label1, label2], horizontal=True)
     reference_telemetry = tel1 if reference_label == label1 else tel2
 
-    meeting = ctx["meeting"]
-    corners = None
-    if pd.notna(meeting.get("circuit_key")):
-        corners = dl.get_circuit_corners(int(meeting["circuit_key"]), ctx["year"])
-    if corners is None or corners.empty:
-        corners = an.detect_corners_from_speed(reference_telemetry)
-        corner_source = "algorithmically detected (official data unavailable for this circuit/year)"
-    else:
-        corner_source = "official numbering (MultiViewer circuit reference)"
+    corners, corner_source = _resolve_corners(ctx, reference_telemetry)
 
     st.caption(f"Corner numbers: {corner_source}.")
     track_fig = pl.plot_track_map(reference_telemetry, color_by=color_by)
     pl.plot_corner_markers(track_fig, corners)
-    st.plotly_chart(track_fig, use_container_width=True)
+    st.plotly_chart(track_fig, width="stretch")
 
     st.subheader("Sector dominance")
     st.caption(f"Fastest of {label1} / {label2} through each mini-sector of the lap.")
@@ -229,7 +243,159 @@ def render_track_map(ctx: dict) -> None:
     else:
         driver_colors = {label1: color1, label2: color2}
         st.plotly_chart(
-            pl.plot_dominance_map(reference_telemetry, dominance, driver_colors), use_container_width=True
+            pl.plot_dominance_map(reference_telemetry, dominance, driver_colors), width="stretch"
+        )
+
+
+def _best_driver_for_team(drivers: pd.DataFrame, laps: pd.DataFrame, team_name: str) -> pd.Series:
+    """The driver with the fastest valid lap for a given team in this session."""
+    team_drivers = drivers[drivers["team_name"] == team_name]
+    best_time, best_number = np.inf, None
+    for number in team_drivers["driver_number"]:
+        driver_laps = laps[(laps["driver_number"] == number) & laps["lap_duration"].notna()]
+        if driver_laps.empty:
+            continue
+        fastest = driver_laps["lap_duration"].min()
+        if fastest < best_time:
+            best_time, best_number = fastest, number
+    if best_number is None:
+        raise dl.DataLoaderError(f"No completed laps for any {team_name} driver in this session.")
+    return team_drivers[team_drivers["driver_number"] == best_number].iloc[0]
+
+
+def _load_team_comparison_telemetry(ctx: dict) -> tuple | None:
+    """Team-mode equivalent of ``_load_comparison_telemetry``: lets the user
+    pick two teams and compares each team's fastest driver's fastest lap."""
+    drivers, laps = ctx["drivers"], ctx["laps"]
+    team_names = sorted(drivers["team_name"].dropna().unique().tolist())
+    if len(team_names) < 2:
+        st.warning("Not enough team data to compare by team.")
+        return None
+
+    col_a, col_b = st.columns(2)
+    team_a = col_a.selectbox("Team A", team_names, index=0, key="corner_team_a")
+    team_b = col_b.selectbox("Team B", team_names, index=min(1, len(team_names) - 1), key="corner_team_b")
+
+    try:
+        row_a = _best_driver_for_team(drivers, laps, team_a)
+        row_b = _best_driver_for_team(drivers, laps, team_b)
+        lap_a = dl.get_fastest_lap_number(laps, int(row_a["driver_number"]))
+        lap_b = dl.get_fastest_lap_number(laps, int(row_b["driver_number"]))
+        with st.spinner(f"Loading telemetry for {row_a['name_acronym']} and {row_b['name_acronym']}..."):
+            tel_a = _load_lap_telemetry_cached(ctx["session_key"], int(row_a["driver_number"]), lap_a)
+            tel_b = _load_lap_telemetry_cached(ctx["session_key"], int(row_b["driver_number"]), lap_b)
+    except dl.DataLoaderError as exc:
+        st.error(str(exc))
+        return None
+
+    return row_a, row_b, tel_a, tel_b
+
+
+def render_corner_analysis(ctx: dict) -> None:
+    window_m = ctx["corner_window_m"]
+    use_team_mode = st.checkbox("Compare best driver of each team instead", key="corner_team_mode")
+
+    if use_team_mode:
+        loaded = _load_team_comparison_telemetry(ctx)
+        if loaded is None:
+            return
+        row1, row2, tel1, tel2 = loaded
+        label1, label2 = row1["name_acronym"], row2["name_acronym"]
+        color1, color2 = get_driver_colors(row1["team_colour"], row2["team_colour"])
+    else:
+        driver1, driver2 = ctx["driver1"], ctx["driver2"]
+        label1, label2 = driver1["name_acronym"], driver2["name_acronym"]
+        color1, color2 = get_driver_colors(driver1["team_colour"], driver2["team_colour"])
+        loaded = _load_comparison_telemetry(ctx)
+        if loaded is None:
+            return
+        _, _, tel1, tel2 = loaded
+
+    corners, corner_source = _resolve_corners(ctx, tel1)
+    if corners.empty:
+        st.warning("No corner data could be determined for this circuit/lap.")
+        return
+
+    st.caption(f"Corner numbers: {corner_source}. Analysis window: ±{window_m:.0f} m around each corner.")
+
+    corner_options = [f"Turn {int(n)}" for n in corners["number"]]
+    default_idx = 0
+    clicked_number = st.session_state.get("_corner_clicked_number")
+    if clicked_number is not None and f"Turn {clicked_number}" in corner_options:
+        default_idx = corner_options.index(f"Turn {clicked_number}")
+    selected_label = st.selectbox("Corner", corner_options, index=default_idx, key="corner_select")
+    selected_number = int(selected_label.replace("Turn ", ""))
+    corner_distance = float(corners.loc[corners["number"] == selected_number, "distance"].iloc[0])
+
+    comparison = an.compare_corner(tel1, tel2, selected_number, corner_distance, window_m)
+    if not (comparison.metrics_a.valid and comparison.metrics_b.valid):
+        st.warning(
+            f"Turn {selected_number}'s ±{window_m:.0f} m window isn't fully covered by telemetry for this lap "
+            "(most often because the corner sits right at the start/finish line, or the lap has a telemetry "
+            "gap). Try a smaller window or a different corner/lap."
+        )
+    else:
+        st.plotly_chart(
+            pl.plot_corner_zoom(tel1, tel2, corner_distance, window_m, label1, label2, color1, color2),
+            width="stretch",
+        )
+        st.info(an.generate_corner_insight(comparison, label1, label2))
+
+        m1, m2 = comparison.metrics_a, comparison.metrics_b
+
+        def _fmt_m(value: float) -> str:
+            return f"{value:.0f} m" if np.isfinite(value) else "N/A"
+
+        col1, col2 = st.columns(2)
+        for col, label, metrics in ((col1, label1, m1), (col2, label2, m2)):
+            with col:
+                st.markdown(f"**{label}**")
+                st.metric("Entry speed", format_speed(metrics.entry_speed_kmh))
+                st.metric("Braking point (before corner)", _fmt_m(metrics.braking_distance_m))
+                st.metric("Apex speed", format_speed(metrics.apex_speed_kmh))
+                st.metric("Full throttle (after corner)", _fmt_m(metrics.throttle_full_offset_m))
+                st.metric("Exit speed", format_speed(metrics.exit_speed_kmh))
+
+    st.subheader("Which driver gains time in each corner")
+    summary = an.build_corner_summary_table(corners, tel1, tel2, label1, label2, window_m)
+    valid_summary = summary[summary["valid"]]
+    if valid_summary.empty:
+        st.warning("Not enough valid corner windows to build the dominance map.")
+    else:
+        corner_results = valid_summary.merge(corners[["number", "x", "y"]], left_on="Corner", right_on="number")
+        corner_results["winner"] = np.where(
+            corner_results["Delta (s)"] > 0, label1, np.where(corner_results["Delta (s)"] < 0, label2, "Even")
+        )
+        driver_colors = {label1: color1, label2: color2, "Even": "#808080"}
+        dominance_fig = pl.plot_corner_dominance_track(tel1, corner_results, driver_colors)
+        selection_state = st.plotly_chart(
+            dominance_fig, width="stretch", on_select="rerun", key="corner_dominance_map"
+        )
+        points = (selection_state or {}).get("selection", {}).get("points", [])
+        if points:
+            customdata = points[0].get("customdata")
+            if customdata:
+                clicked = int(customdata[0])
+                if clicked != st.session_state.get("_corner_clicked_number"):
+                    st.session_state["_corner_clicked_number"] = clicked
+                    st.rerun()
+
+    st.subheader("Corner summary")
+    st.caption("Click a column header to sort.")
+    st.dataframe(summary.drop(columns=["valid"]), width="stretch", hide_index=True)
+
+    with st.expander("How these metrics are calculated", expanded=False):
+        st.markdown(
+            "- **Entry / exit speed** — speed at the start/end of the ± window around the corner.\n"
+            "- **Braking point** — distance before the corner where the brake first engages. OpenF1's brake "
+            "channel (like FastF1's) is effectively on/off, not a pressure value, so this is a single "
+            "on-point rather than a brake-pressure curve.\n"
+            "- **Apex** — the minimum-speed point inside the window.\n"
+            "- **Full throttle** — distance after the corner where throttle first reaches 100%.\n"
+            "- **Delta** — time to cross the whole window, second driver minus first — positive means the "
+            "first driver is faster through this corner.\n"
+            "- A corner is skipped, with a warning, rather than estimated, when its window isn't fully "
+            "covered by telemetry — most commonly a corner sitting right at the start/finish line."
         )
 
 
@@ -262,7 +428,7 @@ def render_race_strategy(ctx: dict) -> None:
     if stints.empty:
         st.info("No tyre stint data published for this session.")
     else:
-        st.plotly_chart(pl.plot_tyre_stints(stints, driver_order, number_to_label), use_container_width=True)
+        st.plotly_chart(pl.plot_tyre_stints(stints, driver_order, number_to_label), width="stretch")
 
     st.subheader("Lap times")
     col_a, col_b = st.columns([2, 1])
@@ -278,7 +444,7 @@ def render_race_strategy(ctx: dict) -> None:
             pl.plot_lap_times(
                 driver_laps, selected_label, number_to_color.get(selected_number, "#808080"), show_filtered
             ),
-            use_container_width=True,
+            width="stretch",
         )
 
     st.subheader("Pit stops")
@@ -295,12 +461,12 @@ def render_race_strategy(ctx: dict) -> None:
         display_table = pit_table[["Driver", "lap_number", "pit_duration", "new_compound"]].rename(
             columns={"lap_number": "Lap", "pit_duration": "Duration (s)", "new_compound": "New compound"}
         )
-        st.dataframe(display_table, use_container_width=True, hide_index=True)
+        st.dataframe(display_table, width="stretch", hide_index=True)
 
     st.subheader("Race position")
     if laps_with_position["position"].notna().any():
         st.plotly_chart(
-            pl.plot_position(laps_with_position, number_to_label, number_to_color), use_container_width=True
+            pl.plot_position(laps_with_position, number_to_label, number_to_color), width="stretch"
         )
     else:
         st.info("No position data published for this session.")
@@ -370,7 +536,7 @@ def render_tyre_degradation(ctx: dict) -> None:
         st.warning(f"Not enough clean laps to fit a degradation trend for {selected_label}.")
         return
 
-    st.plotly_chart(pl.plot_tyre_degradation(stints_with_fit, selected_label), use_container_width=True)
+    st.plotly_chart(pl.plot_tyre_degradation(stints_with_fit, selected_label), width="stretch")
     st.caption(
         "A linear fit is a simplification: the first lap or two of a stint can still be skewed by "
         "traffic, a standing start or cold tyres/brakes, which this model doesn't separate from "
@@ -389,18 +555,20 @@ def render_tyre_degradation(ctx: dict) -> None:
             for s in stints_with_fit
         ]
     )
-    st.dataframe(summary, use_container_width=True, hide_index=True)
+    st.dataframe(summary, width="stretch", hide_index=True)
 
 
 def main() -> None:
     st.title("🏎️ F1 Telemetry Dashboard")
     st.caption(
         "Real Formula 1 session data via the free OpenF1 API — lap comparison, track dominance, "
-        "race strategy and tyre degradation."
+        "race strategy, tyre degradation and corner-by-corner analysis."
     )
 
     ctx = render_sidebar()
-    tab1, tab2, tab3, tab4 = st.tabs(["Lap Comparison", "Track Map", "Race Strategy", "Tyre Degradation"])
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+        ["Lap Comparison", "Track Map", "Race Strategy", "Tyre Degradation", "Corner Analysis"]
+    )
 
     if ctx is None:
         with tab1:
@@ -415,6 +583,8 @@ def main() -> None:
         render_race_strategy(ctx)
     with tab4:
         render_tyre_degradation(ctx)
+    with tab5:
+        render_corner_analysis(ctx)
 
 
 if __name__ == "__main__":

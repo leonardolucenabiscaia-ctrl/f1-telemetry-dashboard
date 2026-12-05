@@ -184,6 +184,23 @@ def test_locate_corners_on_distance_nearest_match():
     assert result["number"].tolist() == [2, 1]
 
 
+def test_locate_corners_on_distance_ignores_nan_telemetry_rows():
+    # A NaN (X, Y) row (e.g. from a telemetry merge gap) sits exactly at the
+    # true nearest point to the corner; without filtering it out, NaN
+    # comparisons corrupt argmin and can "win" the match regardless of how
+    # far it actually is from the corner.
+    reference = pd.DataFrame(
+        {
+            "X": [0, np.nan, 20, 30, 40],
+            "Y": [0, np.nan, 0, 0, 0],
+            "Distance": [0, 999, 200, 300, 400],
+        }
+    )
+    corners = pd.DataFrame({"number": [1], "x": [21], "y": [0]})
+    result = locate_corners_on_distance(corners, reference)
+    assert result.loc[0, "distance"] == 200  # the valid X=20 row, not the NaN row's 999
+
+
 def _make_corner_telemetry() -> pd.DataFrame:
     """A synthetic straight -> brake -> apex(150m) -> throttle -> straight corner.
 

@@ -397,6 +397,11 @@ def locate_corners_on_distance(corners: pd.DataFrame, reference_telemetry: pd.Da
     gives that corner's distance along the lap.
     """
     corners = corners.copy()
+    # A handful of samples can have no (X, Y) fix (e.g. a telemetry merge
+    # that found no location sample within tolerance); left in, a single NaN
+    # silently wins every argmin search below since any comparison against
+    # NaN is False, corrupting the match for every corner.
+    reference_telemetry = reference_telemetry.dropna(subset=["X", "Y"])
     if reference_telemetry.empty or corners.empty:
         corners["distance"] = np.nan
         return corners

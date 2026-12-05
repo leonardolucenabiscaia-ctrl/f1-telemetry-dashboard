@@ -305,3 +305,89 @@ def plot_tyre_degradation(
     )
     _style_axes(fig)
     return fig
+
+
+def plot_corner_zoom(
+    telemetry_a: pd.DataFrame,
+    telemetry_b: pd.DataFrame,
+    corner_distance: float,
+    window_m: float,
+    label_a: str,
+    label_b: str,
+    color_a: str,
+    color_b: str,
+) -> go.Figure:
+    """Zoomed Speed/Throttle/Brake view around one corner, corner position marked."""
+    window_start = corner_distance - window_m
+    window_end = corner_distance + window_m
+    channels = [("Speed", "Speed (km/h)"), ("Throttle", "Throttle (%)"), ("Brake", "Brake")]
+    fig = make_subplots(
+        rows=len(channels), cols=1, shared_xaxes=True, vertical_spacing=0.06,
+        subplot_titles=[title for _, title in channels],
+    )
+    for i, (col, _) in enumerate(channels, start=1):
+        for telemetry, label, color in ((telemetry_a, label_a, color_a), (telemetry_b, label_b, color_b)):
+            windowed = telemetry[(telemetry["Distance"] >= window_start) & (telemetry["Distance"] <= window_end)]
+            fig.add_trace(
+                go.Scatter(
+                    x=windowed["Distance"],
+                    y=windowed[col],
+                    name=label,
+                    legendgroup=label,
+                    showlegend=(i == 1),
+                    line=dict(color=color, width=2),
+                    mode="lines+markers",
+                    marker=dict(size=4),
+                ),
+                row=i,
+                col=1,
+            )
+        fig.add_vline(x=corner_distance, line_dash="dash", line_color="#FAFAFA", row=i, col=1)
+    fig.update_xaxes(title_text="Distance (m)", row=len(channels), col=1)
+    fig.update_layout(height=560, hovermode="x unified", **_LAYOUT_DEFAULTS)
+    _style_axes(fig)
+    return fig
+
+
+def plot_corner_dominance_track(
+    reference_telemetry: pd.DataFrame, corner_results: pd.DataFrame, driver_colors: dict[str, str]
+) -> go.Figure:
+    """Track outline with each corner marked and colored by whichever driver
+    gains time there; hover shows the time gained.
+
+    ``corner_results`` is expected to carry ``number``, ``x``, ``y``,
+    ``winner`` and ``Delta (s)`` columns, e.g. the output of
+    ``analysis.build_corner_summary_table`` merged with corner positions.
+    """
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=reference_telemetry["X"],
+            y=reference_telemetry["Y"],
+            mode="lines",
+            line=dict(color=GRID_COLOR, width=3),
+            showlegend=False,
+            hoverinfo="skip",
+        )
+    )
+    for winner in corner_results["winner"].unique():
+        subset = corner_results[corner_results["winner"] == winner]
+        color = driver_colors.get(winner, "#808080")
+        fig.add_trace(
+            go.Scatter(
+                x=subset["x"],
+                y=subset["y"],
+                mode="markers+text",
+                text=[str(n) for n in subset["number"]],
+                textposition="top center",
+                textfont=dict(color="#FAFAFA", size=11),
+                marker=dict(size=14, color=color, line=dict(width=1, color="#FAFAFA")),
+                name=str(winner),
+                customdata=list(zip(subset["number"], subset["Delta (s)"].abs())),
+                hovertemplate=f"Turn %{{text}}<br>{winner} gains %{{customdata[1]:.3f}}s<extra></extra>",
+            )
+        )
+    fig.update_layout(height=600, **_LAYOUT_DEFAULTS)
+    fig.update_xaxes(visible=False, scaleanchor="y", scaleratio=1)
+    fig.update_yaxes(visible=False)
+    return fig
