@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import time
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -48,11 +49,17 @@ class DataLoaderError(Exception):
     """Raised when session data cannot be retrieved or is unavailable."""
 
 
+MAX_RETRIES = 3
+RETRY_BACKOFF_SECONDS = 2.0
+
+
 def _request(endpoint: str, params: dict | None = None, extra_query: str = "") -> list[dict]:
     """GET an OpenF1 endpoint and return the parsed JSON list.
 
     ``extra_query`` carries raw ``field>value`` / ``field<value`` range
-    filters, which OpenF1 expects un-escaped in the query string.
+    filters, which OpenF1 expects un-escaped in the query string. Retries
+    with backoff on HTTP 429 (OpenF1 is free and shared, so rate limiting
+    under heavy use is expected, not exceptional).
     """
     url = f"{OPENF1_BASE}/{endpoint}"
     parts = []
@@ -62,15 +69,24 @@ def _request(endpoint: str, params: dict | None = None, extra_query: str = "") -
         parts.append(extra_query)
     if parts:
         url += "?" + "&".join(parts)
-    try:
-        resp = requests.get(url, timeout=REQUEST_TIMEOUT, headers=HTTP_HEADERS)
-        resp.raise_for_status()
-    except requests.Timeout as exc:
-        raise DataLoaderError(
-            "The F1 data service took too long to respond. Please try again."
-        ) from exc
-    except requests.RequestException as exc:
-        raise DataLoaderError(f"Could not reach the F1 data service: {exc}") from exc
+
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            resp = requests.get(url, timeout=REQUEST_TIMEOUT, headers=HTTP_HEADERS)
+            if resp.status_code == 429 and attempt < MAX_RETRIES:
+                time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            break
+        except requests.Timeout as exc:
+            raise DataLoaderError(
+                "The F1 data service took too long to respond. Please try again."
+            ) from exc
+        except requests.RequestException as exc:
+            if "429" in str(exc) and attempt < MAX_RETRIES:
+                time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
+                continue
+            raise DataLoaderError(f"Could not reach the F1 data service: {exc}") from exc
     try:
         return resp.json()
     except ValueError as exc:
@@ -81,11 +97,6 @@ def get_available_seasons() -> list[int]:
     """List seasons with real OpenF1 coverage, most recent first."""
     current_year = dt.datetime.now(dt.timezone.utc).year
     return list(range(current_year, EARLIEST_SEASON - 1, -1))
-
-
-def _precache_session_dir(year: int, meeting_name: str, session_name: str) -> Path:
-    slug = f"{year}_{meeting_name}_{session_name}".lower().replace(" ", "_")
-    return PRECACHE_DIR / slug
 
 
 def list_precached_sessions() -> list[dict]:
@@ -219,6 +230,9 @@ def get_circuit_corners(circuit_key: int, year: int) -> pd.DataFrame | None:
     Returns None (never raises) when unavailable, so callers can fall back
     to algorithmic corner detection.
     """
+    precached = _try_precached_corners(circuit_key, year)
+    if precached is not None:
+        return precached
     try:
         resp = requests.get(
             f"{MULTIVIEWER_BASE}/circuits/{circuit_key}/{year}", timeout=REQUEST_TIMEOUT, headers=HTTP_HEADERS
@@ -244,6 +258,15 @@ def _try_precached(session_key: int, table: str) -> pd.DataFrame | None:
         if meta.get("session_key") == session_key:
             session_dir = PRECACHE_DIR / meta["slug"]
             return _load_precached_table(session_dir, table)
+    return None
+
+
+def _try_precached_corners(circuit_key: int, year: int) -> pd.DataFrame | None:
+    """Look up circuit corners by (circuit, year) rather than session_key."""
+    for meta in list_precached_sessions():
+        if meta.get("circuit_key") == circuit_key and meta.get("year") == year:
+            session_dir = PRECACHE_DIR / meta["slug"]
+            return _load_precached_table(session_dir, "circuit_corners")
     return None
 
 

@@ -7,7 +7,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from src.utils import COMPOUND_COLORS, get_compound_color
+from src.utils import get_compound_color
 
 PAPER_BG = "#0E1117"
 PLOT_BG = "#1A1D24"
