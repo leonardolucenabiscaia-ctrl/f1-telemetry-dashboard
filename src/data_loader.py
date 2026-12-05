@@ -31,6 +31,15 @@ MULTIVIEWER_BASE = "https://api.multiviewer.app/api/v1"
 REQUEST_TIMEOUT = 20
 EARLIEST_SEASON = 2023
 
+# A browser-like UA avoids bot-protection challenges on the MultiViewer API;
+# used for every outgoing request for consistency.
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    )
+}
+
 PRECACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "precache"
 TELEMETRY_BUFFER_SECONDS = 1.0  # margin added around a lap's time window
 
@@ -54,7 +63,7 @@ def _request(endpoint: str, params: dict | None = None, extra_query: str = "") -
     if parts:
         url += "?" + "&".join(parts)
     try:
-        resp = requests.get(url, timeout=REQUEST_TIMEOUT)
+        resp = requests.get(url, timeout=REQUEST_TIMEOUT, headers=HTTP_HEADERS)
         resp.raise_for_status()
     except requests.Timeout as exc:
         raise DataLoaderError(
@@ -211,7 +220,9 @@ def get_circuit_corners(circuit_key: int, year: int) -> pd.DataFrame | None:
     to algorithmic corner detection.
     """
     try:
-        resp = requests.get(f"{MULTIVIEWER_BASE}/circuits/{circuit_key}/{year}", timeout=REQUEST_TIMEOUT)
+        resp = requests.get(
+            f"{MULTIVIEWER_BASE}/circuits/{circuit_key}/{year}", timeout=REQUEST_TIMEOUT, headers=HTTP_HEADERS
+        )
         resp.raise_for_status()
         payload = resp.json()
     except (requests.RequestException, ValueError):
@@ -220,8 +231,11 @@ def get_circuit_corners(circuit_key: int, year: int) -> pd.DataFrame | None:
     if not corners:
         return None
     df = pd.DataFrame(corners)
+    df["x"] = df["trackPosition"].apply(lambda p: p["x"])
+    df["y"] = df["trackPosition"].apply(lambda p: p["y"])
+    df = df.drop(columns=["trackPosition"])
     df.attrs["rotation"] = payload.get("rotation", 0)
-    return df
+    return df[["number", "x", "y", "angle", "length"]]
 
 
 def _try_precached(session_key: int, table: str) -> pd.DataFrame | None:

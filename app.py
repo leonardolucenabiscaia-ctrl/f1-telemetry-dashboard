@@ -121,26 +121,41 @@ def render_sidebar() -> dict | None:
         }
 
 
-def render_lap_comparison(ctx: dict) -> None:
+def _load_comparison_telemetry(ctx: dict) -> tuple | None:
+    """Resolve lap numbers and fetch telemetry for the two sidebar-selected drivers.
+
+    Shared by the Lap Comparison and Track Map tabs so a lap is only
+    fetched once (subsequent calls hit Streamlit's cache).
+    """
     laps = ctx["laps"]
     driver1, driver2 = ctx["driver1"], ctx["driver2"]
     label1, label2 = driver1["name_acronym"], driver2["name_acronym"]
-    color1, color2 = get_driver_colors(driver1["team_colour"], driver2["team_colour"])
-
     try:
         lap1 = _resolve_lap_number(laps, int(driver1["driver_number"]), ctx["lap1_selection"])
         lap2 = _resolve_lap_number(laps, int(driver2["driver_number"]), ctx["lap2_selection"])
     except dl.DataLoaderError as exc:
         st.error(str(exc))
-        return
-
+        return None
     try:
         with st.spinner(f"Loading telemetry for {label1} (lap {lap1}) and {label2} (lap {lap2})..."):
             tel1 = _load_lap_telemetry_cached(ctx["session_key"], int(driver1["driver_number"]), lap1)
             tel2 = _load_lap_telemetry_cached(ctx["session_key"], int(driver2["driver_number"]), lap2)
     except dl.DataLoaderError as exc:
         st.error(str(exc))
+        return None
+    return lap1, lap2, tel1, tel2
+
+
+def render_lap_comparison(ctx: dict) -> None:
+    laps = ctx["laps"]
+    driver1, driver2 = ctx["driver1"], ctx["driver2"]
+    label1, label2 = driver1["name_acronym"], driver2["name_acronym"]
+    color1, color2 = get_driver_colors(driver1["team_colour"], driver2["team_colour"])
+
+    loaded = _load_comparison_telemetry(ctx)
+    if loaded is None:
         return
+    lap1, lap2, tel1, tel2 = loaded
 
     lap_time1 = laps[(laps["driver_number"] == driver1["driver_number"]) & (laps["lap_number"] == lap1)][
         "lap_duration"
@@ -179,6 +194,48 @@ def render_placeholder(name: str) -> None:
     st.info(f"🚧 {name} is coming in the next build step.")
 
 
+def render_track_map(ctx: dict) -> None:
+    driver1, driver2 = ctx["driver1"], ctx["driver2"]
+    label1, label2 = driver1["name_acronym"], driver2["name_acronym"]
+    color1, color2 = get_driver_colors(driver1["team_colour"], driver2["team_colour"])
+
+    loaded = _load_comparison_telemetry(ctx)
+    if loaded is None:
+        return
+    _, _, tel1, tel2 = loaded
+
+    col_a, col_b = st.columns([1, 1])
+    color_by = col_a.radio("Color track by", ["Speed", "Gear", "Throttle/Brake"], horizontal=True)
+    reference_label = col_b.radio("Reference lap for coloring", [label1, label2], horizontal=True)
+    reference_telemetry = tel1 if reference_label == label1 else tel2
+
+    meeting = ctx["meeting"]
+    corners = None
+    if pd.notna(meeting.get("circuit_key")):
+        corners = dl.get_circuit_corners(int(meeting["circuit_key"]), ctx["year"])
+    if corners is None or corners.empty:
+        corners = an.detect_corners_from_speed(reference_telemetry)
+        corner_source = "algorithmically detected (official data unavailable for this circuit/year)"
+    else:
+        corner_source = "official numbering (MultiViewer circuit reference)"
+
+    st.caption(f"Corner numbers: {corner_source}.")
+    track_fig = pl.plot_track_map(reference_telemetry, color_by=color_by)
+    pl.plot_corner_markers(track_fig, corners)
+    st.plotly_chart(track_fig, use_container_width=True)
+
+    st.subheader("Sector dominance")
+    st.caption(f"Fastest of {label1} / {label2} through each mini-sector of the lap.")
+    dominance = an.compute_sector_dominance({label1: tel1, label2: tel2}, n_segments=40)
+    if dominance.empty or dominance["fastest_driver"].isna().all():
+        st.warning("Not enough overlapping telemetry to compute sector dominance.")
+    else:
+        driver_colors = {label1: color1, label2: color2}
+        st.plotly_chart(
+            pl.plot_dominance_map(reference_telemetry, dominance, driver_colors), use_container_width=True
+        )
+
+
 def main() -> None:
     st.title("🏎️ F1 Telemetry Dashboard")
     st.caption(
@@ -197,7 +254,7 @@ def main() -> None:
     with tab1:
         render_lap_comparison(ctx)
     with tab2:
-        render_placeholder("Track Map")
+        render_track_map(ctx)
     with tab3:
         render_placeholder("Race Strategy")
     with tab4:
