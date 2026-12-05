@@ -236,6 +236,79 @@ def render_track_map(ctx: dict) -> None:
         )
 
 
+def render_race_strategy(ctx: dict) -> None:
+    session_key = ctx["session_key"]
+    drivers = ctx["drivers"]
+    laps = ctx["laps"]
+
+    try:
+        with st.spinner("Loading stints, pit stops and position data..."):
+            stints = dl.get_stints(session_key)
+            pits = dl.get_pit_stops(session_key)
+            position = dl.get_position(session_key)
+            race_control = dl.get_race_control(session_key)
+    except dl.DataLoaderError as exc:
+        st.error(str(exc))
+        return
+
+    number_to_label = dict(zip(drivers["driver_number"], drivers["name_acronym"]))
+    number_to_color = dict(zip(drivers["driver_number"], drivers["team_colour"]))
+
+    laps_with_position = an.merge_position_at_lap_end(laps, position)
+    final_position = laps_with_position.sort_values("lap_number").groupby("driver_number")["position"].last()
+    driver_order = final_position.sort_values().index.tolist()
+    for number in drivers["driver_number"]:
+        if number not in driver_order:
+            driver_order.append(number)
+
+    st.subheader("Tyre stints")
+    if stints.empty:
+        st.info("No tyre stint data published for this session.")
+    else:
+        st.plotly_chart(pl.plot_tyre_stints(stints, driver_order, number_to_label), use_container_width=True)
+
+    st.subheader("Lap times")
+    col_a, col_b = st.columns([2, 1])
+    selected_label = col_a.selectbox("Driver", drivers["name_acronym"].tolist(), key="strategy_driver")
+    show_filtered = col_b.toggle("Hide pit / caution laps", value=True)
+    selected_number = int(drivers[drivers["name_acronym"] == selected_label].iloc[0]["driver_number"])
+    flagged_laps = an.flag_pit_and_caution_laps(laps, pits, race_control)
+    driver_laps = flagged_laps[flagged_laps["driver_number"] == selected_number]
+    if driver_laps["lap_duration"].notna().sum() == 0:
+        st.warning(f"{selected_label} has no valid lap times in this session.")
+    else:
+        st.plotly_chart(
+            pl.plot_lap_times(
+                driver_laps, selected_label, number_to_color.get(selected_number, "#808080"), show_filtered
+            ),
+            use_container_width=True,
+        )
+
+    st.subheader("Pit stops")
+    pit_table = an.build_pit_stop_summary(pits, stints)
+    if pit_table.empty:
+        st.info("No pit stop data published for this session.")
+    else:
+        pit_table = pit_table.copy()
+        pit_table["Driver"] = pit_table["driver_number"].map(number_to_label)
+        pit_table["pit_duration"] = pit_table["pit_duration"].apply(
+            lambda v: f"{v:.1f}" if pd.notna(v) else "N/A"
+        )
+        pit_table["new_compound"] = pit_table["new_compound"].fillna("Unknown")
+        display_table = pit_table[["Driver", "lap_number", "pit_duration", "new_compound"]].rename(
+            columns={"lap_number": "Lap", "pit_duration": "Duration (s)", "new_compound": "New compound"}
+        )
+        st.dataframe(display_table, use_container_width=True, hide_index=True)
+
+    st.subheader("Race position")
+    if laps_with_position["position"].notna().any():
+        st.plotly_chart(
+            pl.plot_position(laps_with_position, number_to_label, number_to_color), use_container_width=True
+        )
+    else:
+        st.info("No position data published for this session.")
+
+
 def main() -> None:
     st.title("🏎️ F1 Telemetry Dashboard")
     st.caption(
@@ -256,7 +329,7 @@ def main() -> None:
     with tab2:
         render_track_map(ctx)
     with tab3:
-        render_placeholder("Race Strategy")
+        render_race_strategy(ctx)
     with tab4:
         render_placeholder("Tyre Degradation")
 

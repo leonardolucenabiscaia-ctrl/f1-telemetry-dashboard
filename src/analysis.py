@@ -252,6 +252,42 @@ def detect_corners_from_speed(
     return corners.rename(columns={"Distance": "distance", "X": "x", "Y": "y"})[["number", "distance", "x", "y"]]
 
 
+def build_pit_stop_summary(pit_stops: pd.DataFrame, stints: pd.DataFrame) -> pd.DataFrame:
+    """One row per pit stop: driver, lap, stop duration and the compound fitted.
+
+    Built from stint *transitions* (every stint after a driver's first one
+    implies a pit stop), not from the ``pit`` endpoint directly: OpenF1's
+    ``pit.lap_number`` is inconsistently one lap off from the next stint's
+    ``lap_start`` across sessions, so matching on it directly silently drops
+    or mislabels stops. The pit-lap number is instead derived from the stint
+    boundary itself (reliable); ``pit_duration`` is then a best-effort lookup
+    against the ``pit`` endpoint, tried at both plausible lap numbers.
+    """
+    columns = ["driver_number", "lap_number", "pit_duration", "new_compound"]
+    if stints.empty:
+        return pd.DataFrame(columns=columns)
+    rows = []
+    for driver, driver_stints in stints.groupby("driver_number"):
+        driver_stints = driver_stints.sort_values("stint_number")
+        driver_pits = pit_stops[pit_stops["driver_number"] == driver] if not pit_stops.empty else pit_stops
+        for _, stint in driver_stints.iloc[1:].iterrows():
+            pit_lap = int(stint["lap_start"]) - 1
+            duration = np.nan
+            if driver_pits is not None and not driver_pits.empty:
+                match = driver_pits[driver_pits["lap_number"].isin([pit_lap, pit_lap + 1])]
+                if not match.empty:
+                    duration = match["pit_duration"].iloc[0]
+            rows.append(
+                {
+                    "driver_number": driver,
+                    "lap_number": pit_lap,
+                    "pit_duration": duration,
+                    "new_compound": stint["compound"],
+                }
+            )
+    return pd.DataFrame(rows, columns=columns).sort_values(["lap_number", "driver_number"]).reset_index(drop=True)
+
+
 def merge_position_at_lap_end(laps: pd.DataFrame, position: pd.DataFrame) -> pd.DataFrame:
     """Attach the race position held at the end of each lap.
 
@@ -269,7 +305,16 @@ def merge_position_at_lap_end(laps: pd.DataFrame, position: pd.DataFrame) -> pd.
             continue
         # Keep the original index as a plain column; drop the placeholder
         # "position" column first so it doesn't clash with the one being joined in.
-        ordered = driver_laps.drop(columns=["position"]).sort_values("lap_end").reset_index()
+        # Laps with no recorded start time (e.g. a missed formation lap) can't
+        # be matched and are dropped here; merge_asof requires non-null keys.
+        ordered = (
+            driver_laps.drop(columns=["position"])
+            .dropna(subset=["lap_end"])
+            .sort_values("lap_end")
+            .reset_index()
+        )
+        if ordered.empty:
+            continue
         merged = pd.merge_asof(
             ordered,
             driver_position[["date", "position"]],

@@ -176,7 +176,7 @@ def plot_dominance_map(telemetry: pd.DataFrame, dominance: pd.DataFrame, driver_
     return fig
 
 
-def plot_tyre_stints(stints: pd.DataFrame, driver_order: list[str], driver_labels: dict[int, str]) -> go.Figure:
+def plot_tyre_stints(stints: pd.DataFrame, driver_order: list[int], driver_labels: dict[int, str]) -> go.Figure:
     """Horizontal stint bars per driver, colored by tyre compound."""
     fig = go.Figure()
     seen_compounds: set[str] = set()
