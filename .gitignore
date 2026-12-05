@@ -1,0 +1,26 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+.DS_Store
+
+# FastF1 raw cache (large, regenerated locally by FastF1 itself)
+cache/
+fastf1_cache/
+.fastf1_cache/
+
+# Note: data/precache/*.parquet IS committed on purpose (scripts/precache.py output),
+# so the deployed demo loads fast without needing FastF1's raw cache.
+
+# Streamlit
+.streamlit/secrets.toml
+
+# IDE
+.vscode/
+.idea/
+
+# pytest
+.pytest_cache/
+*.egg-info/
